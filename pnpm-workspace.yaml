@@ -1,5 +1,17 @@
+# Single-package workspace settings for pnpm 12+.
+# Overrides live here (package.json "pnpm.overrides" is ignored by pnpm 12).
+
 pmOnFail: ignore
+
+packages:
+  - '.'
+
+# happy-dom declares ws ^8.21.0; lockfile had resolved 8.22.0 (vulnerable <8.23.0).
+# 8.23.3 is within that range and patches GHSA-37g9-w4hg-h9qr (dev-only test env).
+overrides:
+  ws: 8.23.3
 
 minimumReleaseAgeExclude:
   - '@next/*'
   - next
+  - ws@8.23.3
