@@ -26,6 +26,185 @@ export type ListPaymentsInput = {
   timeoutMs?: number
 }
 
+export type CreatePaymentInput = {
+  baseUrl: string
+  accessToken: string
+  idempotencyKey: string
+  body: {
+    merchantId: string
+    accountId: string
+    amount: string
+    currency: string
+    merchantReference?: string | null
+    description?: string | null
+  }
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export type TransitionPaymentInput = {
+  baseUrl: string
+  accessToken: string
+  paymentId: string
+  idempotencyKey: string
+  status: string
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export type PaymentScopedInput = {
+  baseUrl: string
+  accessToken: string
+  paymentId: string
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}
+
+export async function getPayment(input: PaymentScopedInput): Promise<PaymentRecord> {
+  return jsonGet(input, `/api/v1/payments/${input.paymentId}`, parsePayment)
+}
+
+export async function createPayment(input: CreatePaymentInput): Promise<{ payment: PaymentRecord; replayed: boolean }> {
+  const response = await jsonWrite({
+    baseUrl: input.baseUrl,
+    accessToken: input.accessToken,
+    method: "POST",
+    path: "/api/v1/payments",
+    idempotencyKey: input.idempotencyKey,
+    body: input.body,
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  })
+  return {
+    payment: parsePayment(response.json),
+    replayed: response.headers.get("Idempotency-Replayed") === "true",
+  }
+}
+
+export async function transitionPayment(
+  input: TransitionPaymentInput,
+): Promise<{ payment: PaymentRecord; replayed: boolean }> {
+  const response = await jsonWrite({
+    baseUrl: input.baseUrl,
+    accessToken: input.accessToken,
+    method: "POST",
+    path: `/api/v1/payments/${input.paymentId}/transitions`,
+    idempotencyKey: input.idempotencyKey,
+    body: { status: input.status },
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  })
+  return {
+    payment: parsePayment(response.json),
+    replayed: response.headers.get("Idempotency-Replayed") === "true",
+  }
+}
+
+export async function listLedger(input: PaymentScopedInput): Promise<unknown> {
+  return jsonGet(input, `/api/v1/payments/${input.paymentId}/ledger`, (payload) => payload)
+}
+
+export async function listOutboxEvents(input: PaymentScopedInput): Promise<unknown> {
+  return jsonGet(input, `/api/v1/payments/${input.paymentId}/outbox-events`, (payload) => payload)
+}
+
+export async function getProjection(input: PaymentScopedInput): Promise<unknown> {
+  return jsonGet(input, `/api/v1/payments/${input.paymentId}/projection`, (payload) => payload)
+}
+
+export async function listMerchantAccounts(input: {
+  baseUrl: string
+  accessToken: string
+  merchantId: string
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}): Promise<unknown> {
+  return jsonGet(
+    { ...input, paymentId: input.merchantId },
+    `/api/v1/merchants/${input.merchantId}/accounts?page=0&size=50`,
+    (payload) => payload,
+  )
+}
+
+async function jsonGet<T>(
+  input: PaymentScopedInput,
+  path: string,
+  parse: (payload: unknown) => T,
+): Promise<T> {
+  const baseUrl = input.baseUrl.replace(/\/$/, "")
+  if (!baseUrl || !input.accessToken) throw new FintechError(503, "BACKEND_NOT_CONFIGURED")
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), input.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  try {
+    const response = await (input.fetchImpl ?? fetch)(new URL(path, ensureHttpUrl(baseUrl)), {
+      method: "GET",
+      cache: "no-store",
+      redirect: "manual",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${input.accessToken}`,
+      },
+    })
+    if (response.status >= 300 && response.status < 400) throw new FintechError(502, "UPSTREAM_REDIRECT")
+    if (!response.ok) {
+      const code = await safeErrorCode(response)
+      throw new FintechError(response.status, code ?? upstreamCode(response.status))
+    }
+    return parse(await response.json())
+  } catch (error) {
+    if (error instanceof FintechError) throw error
+    if (isAbort(error)) throw new FintechError(504, "TIMEOUT")
+    throw new FintechError(502, "NETWORK")
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+async function jsonWrite(input: {
+  baseUrl: string
+  accessToken: string
+  method: string
+  path: string
+  idempotencyKey: string
+  body: unknown
+  fetchImpl?: typeof fetch
+  timeoutMs?: number
+}): Promise<{ json: unknown; headers: Headers }> {
+  const baseUrl = input.baseUrl.replace(/\/$/, "")
+  if (!baseUrl || !input.accessToken) throw new FintechError(503, "BACKEND_NOT_CONFIGURED")
+  if (!input.idempotencyKey) throw new FintechError(400, "IDEMPOTENCY_KEY_REQUIRED")
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), input.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  try {
+    const response = await (input.fetchImpl ?? fetch)(new URL(input.path, ensureHttpUrl(baseUrl)), {
+      method: input.method,
+      cache: "no-store",
+      redirect: "manual",
+      signal: controller.signal,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${input.accessToken}`,
+        "Idempotency-Key": input.idempotencyKey,
+      },
+      body: JSON.stringify(input.body),
+    })
+    if (response.status >= 300 && response.status < 400) throw new FintechError(502, "UPSTREAM_REDIRECT")
+    if (!response.ok) {
+      const code = await safeErrorCode(response)
+      throw new FintechError(response.status, code ?? upstreamCode(response.status))
+    }
+    return { json: await response.json(), headers: response.headers }
+  } catch (error) {
+    if (error instanceof FintechError) throw error
+    if (isAbort(error)) throw new FintechError(504, "TIMEOUT")
+    throw new FintechError(502, "NETWORK")
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
 export async function listPayments(input: ListPaymentsInput): Promise<PaymentPage> {
   const baseUrl = input.baseUrl.replace(/\/$/, "")
   if (!baseUrl || !input.accessToken) {
